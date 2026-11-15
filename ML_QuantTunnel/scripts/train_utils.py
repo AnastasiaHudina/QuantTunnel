@@ -176,6 +176,13 @@ def base_parser(description):
                         "спектральным смещением); None — без признаков")
     p.add_argument("--fourier_sigma", type=float, default=2.0,
                    help="масштаб частот Fourier-признаков (B ~ N(0,sigma^2))")
+    p.add_argument("--norm_all_phases", action="store_true",
+                   help="штраф за норму во всех фазах (а не только в фазе 3): "
+                        "предотвращает уход нормы в фазах 1-2 и катастрофу "
+                        "фазы 3, когда L-BFGS чинит норму ценой PDE-решения")
+    p.add_argument("--norm_weight_early", type=float, default=10.0,
+                   help="вес нормы в фазах 1-2 при --norm_all_phases "
+                        "(мягкий, чтобы не подавить обучение волны)")
     p.add_argument("--init_weights", type=str, default=None,
                    help="путь к чекпоинту: загрузить только веса сети")
     p.add_argument("--eval_only", type=str, default=None,
@@ -203,6 +210,7 @@ def _save_sidecar(ckpt_path, cfg, args):
         "norm_nx": args.norm_nx,
         "fourier_m": args.fourier_m,
         "fourier_sigma": args.fourier_sigma,
+        "norm_all_phases": bool(args.norm_all_phases),
         "recipe": {
             "adam_iter": args.adam_iter,
             "lbfgs_iter": args.lbfgs_iter,
@@ -420,10 +428,20 @@ def run_training(cfg, args):
         return
 
     # ------------------------------------------------------------------
-    # Фазы 1-2: модель БЕЗ norm_penalty (быстрее: нет 6400 точек нормы)
+    # Фазы 1-2.
+    # norm_all_phases=False: модель БЕЗ нормы (быстрее), норма только в фазе 3.
+    # norm_all_phases=True: модель С нормой во всех фазах (мягкий вес в 1-2),
+    #   чтобы норма не уходила и фаза 3 не разрушала PDE-решение.
     # ------------------------------------------------------------------
-    print("Собираем модель без norm_penalty (фазы 1-2)...")
-    model_plain = mod.build_model(**build_kwargs)
+    norm_early = args.norm_all_phases
+    norm_kwargs = dict(
+        norm_penalty=norm_early,
+        norm_penalty_slices=args.norm_slices,
+        norm_penalty_nx=args.norm_nx,
+    )
+    print(f"Собираем модель (norm_penalty в фазах 1-2: "
+          f"{'да, weight=' + str(args.norm_weight_early) if norm_early else 'нет'})...")
+    model_plain = mod.build_model(**norm_kwargs, **build_kwargs)
 
     if args.init_weights:
         mod.load_net_weights(model_plain, args.init_weights)
@@ -432,7 +450,9 @@ def run_training(cfg, args):
     if args.adam_iter > 0:
         print(f"\n=== ФАЗА 1: Adam ({args.adam_iter} итераций) ===")
         mod.compile_model(model_plain, "adam", lr=args.lr,
-                          norm_penalty=False, **compile_kwargs)
+                          norm_penalty=norm_early,
+                          norm_penalty_weight=args.norm_weight_early,
+                          **compile_kwargs)
         train_with_bar(model_plain, total=args.adam_iter,
                        desc="Фаза 1 (Adam)", display_every=500,
                        optimizer_type="adam")
@@ -442,17 +462,19 @@ def run_training(cfg, args):
             # Adam отработал в float32; для L-BFGS пересобираем модель
             # в float64 и переносим веса (load_state_dict кастует dtype).
             dde.config.set_default_float("float64")
-            model_f64 = mod.build_model(**build_kwargs)
+            model_f64 = mod.build_model(**norm_kwargs, **build_kwargs)
             model_f64.net.load_state_dict(model_plain.net.state_dict())
             model_plain = model_f64
             print("\nПереключение в float64 для L-BFGS (веса перенесены).")
 
     if args.lbfgs_iter > 0:
-        print(f"\n=== ФАЗА 2: L-BFGS без нормы "
+        print(f"\n=== ФАЗА 2: L-BFGS "
               f"({args.lbfgs_iter} итераций, maxls={args.maxls}) ===")
         set_lbfgs(maxiter=args.lbfgs_iter, maxls=args.maxls)
         mod.compile_model(model_plain, "L-BFGS",
-                          norm_penalty=False, **compile_kwargs)
+                          norm_penalty=norm_early,
+                          norm_penalty_weight=args.norm_weight_early,
+                          **compile_kwargs)
         train_with_bar(model_plain, total=args.lbfgs_iter,
                        desc="Фаза 2 (L-BFGS)", display_every=100,
                        optimizer_type="lbfgs")
@@ -462,17 +484,22 @@ def run_training(cfg, args):
     print(f"\nПромежуточный чекпоинт (фазы 1-2): {intermediate}")
 
     # ------------------------------------------------------------------
-    # Фаза 3: модель С norm_penalty, веса переносим из model_plain
+    # Фаза 3: жёсткий штраф за норму.
     # ------------------------------------------------------------------
-    print("\nСобираем модель с norm_penalty (фаза 3)...")
-    model = mod.build_model(
-        norm_penalty=True,
-        norm_penalty_slices=args.norm_slices,
-        norm_penalty_nx=args.norm_nx,
-        **build_kwargs,
-    )
-    model.net.load_state_dict(model_plain.net.state_dict())
-    print("Веса перенесены из model_plain.")
+    if norm_early:
+        # Модель уже с нормой — просто усиливаем вес.
+        model = model_plain
+        print("\nФаза 3: усиливаем штраф за норму на той же модели.")
+    else:
+        print("\nСобираем модель с norm_penalty (фаза 3)...")
+        model = mod.build_model(
+            norm_penalty=True,
+            norm_penalty_slices=args.norm_slices,
+            norm_penalty_nx=args.norm_nx,
+            **build_kwargs,
+        )
+        model.net.load_state_dict(model_plain.net.state_dict())
+        print("Веса перенесены из model_plain.")
 
     # Компелируем всегда (даже если norm_iter=0): model.save() требует
     # наличия оптимизатора.
