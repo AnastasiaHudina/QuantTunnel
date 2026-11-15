@@ -78,18 +78,23 @@ def load_model(test, ckpt, width, depth):
 
     # Сайдкар с архитектурой (пишет train_utils._save_sidecar).
     sidecar = Path(ckpt).with_suffix(".json")
+    fourier_m, fourier_sigma = None, 2.0
     if sidecar.exists():
         with open(sidecar, encoding="utf-8") as f:
             meta = json.load(f)
         width = meta.get("width", width)
         depth = meta.get("depth", depth)
+        fourier_m = meta.get("fourier_m")
+        fourier_sigma = meta.get("fourier_sigma", 2.0)
         if meta.get("float64") or meta.get("lbfgs_float64"):
             dde.config.set_default_float("float64")
         print(f"Архитектура из сайдкара: [{width}]*{depth}, "
+              f"fourier_m={fourier_m}, "
               f"float64={meta.get('float64') or meta.get('lbfgs_float64')}")
 
     model = mod.build_model(norm_penalty=False,
-                            net_width=width, net_depth=depth)
+                            net_width=width, net_depth=depth,
+                            fourier_m=fourier_m, fourier_sigma=fourier_sigma)
     mod.compile_model(model, "adam")
     mod.load_net_weights(model, ckpt)
     print(f"Веса загружены: {ckpt}")

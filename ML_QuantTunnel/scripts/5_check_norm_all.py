@@ -105,6 +105,8 @@ def _build_and_compile(build_fn, compile_fn, ckpt=None):
             build_kwargs = dict(
                 net_width=meta.get("width", 50),
                 net_depth=meta.get("depth", 5),
+                fourier_m=meta.get("fourier_m"),
+                fourier_sigma=meta.get("fourier_sigma", 2.0),
             )
             if meta.get("float64") or meta.get("lbfgs_float64"):
                 dde.config.set_default_float("float64")

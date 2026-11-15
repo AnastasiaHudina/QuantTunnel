@@ -37,6 +37,7 @@ import deepxde as dde
 from physics.constants import h_planck, m
 from physics.initial_condition import u_initial, v_initial
 from physics.boundary_conditions import boundary_values, check_L_sufficient
+from model.net_utils import build_net
 
 
 # ---------------------------------------------------------------------------
@@ -130,12 +131,13 @@ def build_norm_penalty_bc(n_slices, nx_slice, offset):
 
 def build_model(num_domain=4000, num_boundary=400, num_initial=400,
                  norm_penalty=False, norm_penalty_slices=8, norm_penalty_nx=400,
-                 net_width=50, net_depth=5):
+                 net_width=50, net_depth=5, fourier_m=None, fourier_sigma=2.0):
     """Собирает dde.Model для теста свободного движения.
 
     norm_penalty: если True, добавляет мягкое ограничение на сохранение
     нормы (см. build_norm_penalty_bc) как дополнительный член в icbcs.
     net_width/net_depth: ёмкость сети (по умолчанию [50]*5, как в плане).
+    fourier_m/fourier_sigma: Random Fourier Features (model/net_utils.py).
     """
 
     ok, info = check_L_sufficient(L=L, x0=X0, b=B, eps=EPS, T=T)
@@ -195,8 +197,7 @@ def build_model(num_domain=4000, num_boundary=400, num_initial=400,
     )
 
     # Архитектура из плана проекта: вход (x,t), 5 скрытых слоёв по 50, tanh.
-    net = dde.nn.FNN([2] + [net_width] * net_depth + [2], "tanh",
-                     "Glorot uniform")
+    net = build_net(net_width, net_depth, fourier_m, fourier_sigma)
 
     model = dde.Model(data, net)
     return model

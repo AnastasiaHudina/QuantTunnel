@@ -171,6 +171,11 @@ def base_parser(description):
                         "плотнее контроль нормы между узлами)")
     p.add_argument("--norm_nx", type=int, default=400,
                    help="точек по x в каждом срезе штрафа за норму")
+    p.add_argument("--fourier_m", type=int, default=None,
+                   help="число Random Fourier Features на входе (борьба со "
+                        "спектральным смещением); None — без признаков")
+    p.add_argument("--fourier_sigma", type=float, default=2.0,
+                   help="масштаб частот Fourier-признаков (B ~ N(0,sigma^2))")
     p.add_argument("--init_weights", type=str, default=None,
                    help="путь к чекпоинту: загрузить только веса сети")
     p.add_argument("--eval_only", type=str, default=None,
@@ -196,6 +201,8 @@ def _save_sidecar(ckpt_path, cfg, args):
         "lbfgs_float64": bool(args.lbfgs_float64),
         "norm_slices": args.norm_slices,
         "norm_nx": args.norm_nx,
+        "fourier_m": args.fourier_m,
+        "fourier_sigma": args.fourier_sigma,
         "recipe": {
             "adam_iter": args.adam_iter,
             "lbfgs_iter": args.lbfgs_iter,
@@ -290,16 +297,27 @@ def evaluate(model, cfg, args, ckpt_path=None):
             D_T = D_pinn
 
     norm_dev_max = float(np.max(np.abs(np.array(norms) - 1.0)))
+    # Плотная сетка по t для критерия нормы: на редкой сетке (целые t)
+    # осцилляции нормы между узлами штрафа не видны, и критерий может
+    # ложно проходить. Сканируем с шагом T/80.
+    ts_dense = np.linspace(0.0, T, 81)
+    norms_dense = []
+    for t_val in ts_dense:
+        X = np.column_stack([x_test, np.full_like(x_test, t_val)])
+        y_pred = model.predict(X)
+        norms_dense.append(_trapz(y_pred[:, 0] ** 2 + y_pred[:, 1] ** 2, x_test))
+    norm_dev_dense = float(np.max(np.abs(np.array(norms_dense) - 1.0)))
     d_T_err = abs(D_T - D_ref_T)
-    ok_norm = norm_dev_max < 1e-3
+    ok_norm = norm_dev_dense < 1e-3
     ok_D = d_T_err < cfg["d_criterion"]
     passed = ok_norm and ok_D
 
     summary = [
         "",
         f"**При t = T = {T}:**",
-        f"- `max|norm - 1| = {norm_dev_max:.4e}` (критерий: < 1e-3) — "
-        f"{'OK' if ok_norm else 'FAIL'}",
+        f"- `max|norm - 1| = {norm_dev_dense:.4e}` (плотная сетка, 81 точка; "
+        f"критерий: < 1e-3) — {'OK' if ok_norm else 'FAIL'}",
+        f"  (на целых t: {norm_dev_max:.4e})",
         f"- `|D_PINN - D_ref(T)| = {d_T_err:.4f}` "
         f"(критерий: < {cfg['d_criterion']}) — {'OK' if ok_D else 'FAIL'}",
         f"- справочно: `|D_PINN - D_packet| = {abs(D_T - D_packet):.4f}`, "
@@ -348,7 +366,7 @@ def run_training(cfg, args):
     print(f"x0={mod.X0}, b={mod.B}, ε={mod.EPS:.6f}, L={mod.L}, T={mod.T}")
     print(f"Сеть: [{args.width}]*{args.depth}, λ_IC={args.ic_weight}, "
           f"λ_BC={args.bc_weight}, λ_norm={args.norm_weight}, "
-          f"num_domain={num_domain}")
+          f"num_domain={num_domain}, fourier_m={args.fourier_m}")
     print(f"Рецепт: {args.adam_iter} Adam + {args.lbfgs_iter} L-BFGS "
           f"+ {args.norm_iter} L-BFGS(norm)")
     if not HAS_TQDM:
@@ -359,6 +377,8 @@ def run_training(cfg, args):
         num_domain=num_domain,
         net_width=args.width,
         net_depth=args.depth,
+        fourier_m=args.fourier_m,
+        fourier_sigma=args.fourier_sigma,
     )
     compile_kwargs = dict(
         ic_weight=args.ic_weight,
@@ -369,6 +389,27 @@ def run_training(cfg, args):
     # eval_only: только оценка чекпоинта
     # ------------------------------------------------------------------
     if args.eval_only:
+        # Архитектура и точность — из JSON-сайдкара, если он есть
+        # (иначе чекпоинты с --width/--depth не загрузятся).
+        sidecar = Path(args.eval_only).with_suffix(".json")
+        if sidecar.exists():
+            with open(sidecar, encoding="utf-8") as f:
+                meta = json.load(f)
+            args.width = meta.get("width", args.width)
+            args.depth = meta.get("depth", args.depth)
+            args.fourier_m = meta.get("fourier_m", args.fourier_m)
+            args.fourier_sigma = meta.get("fourier_sigma", args.fourier_sigma)
+            if meta.get("float64") or meta.get("lbfgs_float64"):
+                dde.config.set_default_float("float64")
+            print(f"Архитектура из сайдкара: [{args.width}]*{args.depth}, "
+                  f"fourier_m={args.fourier_m}")
+            build_kwargs = dict(
+                num_domain=meta.get("num_domain", num_domain),
+                net_width=args.width,
+                net_depth=args.depth,
+                fourier_m=args.fourier_m,
+                fourier_sigma=args.fourier_sigma,
+            )
         model = mod.build_model(norm_penalty=True, **build_kwargs)
         mod.compile_model(model, "adam", norm_penalty=True,
                           norm_penalty_weight=args.norm_weight,

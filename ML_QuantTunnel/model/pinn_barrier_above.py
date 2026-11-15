@@ -28,6 +28,7 @@ import deepxde as dde
 from physics.constants import h_planck, m
 from physics.initial_condition import u_initial, v_initial
 from physics.boundary_conditions import boundary_values, check_L_sufficient
+from model.net_utils import build_net
 
 
 # ---------------------------------------------------------------------------
@@ -113,11 +114,14 @@ def build_model(
     norm_penalty_nx=400,
     net_width=50,
     net_depth=5,
+    fourier_m=None,
+    fourier_sigma=2.0,
 ):
     """
     Собирает dde.Model для Теста 3 (надбарьерное прохождение).
 
     net_width/net_depth — ёмкость сети (Отчёт 9, Шаг 2).
+    fourier_m/fourier_sigma — Random Fourier Features (model/net_utils.py).
     """
     assert EPS > W_BARRIER, (
         f"Для Теста 3 нужно ε > W, а сейчас EPS={EPS}, W={W_BARRIER}"
@@ -196,8 +200,7 @@ def build_model(
         num_initial=num_initial,
     )
 
-    net = dde.nn.FNN([2] + [net_width] * net_depth + [2], "tanh",
-                     "Glorot uniform")
+    net = build_net(net_width, net_depth, fourier_m, fourier_sigma)
     model = dde.Model(data, net)
     return model
 
