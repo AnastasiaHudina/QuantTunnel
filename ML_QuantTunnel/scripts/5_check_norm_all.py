@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import deepxde as dde
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -28,11 +29,11 @@ except AttributeError:
 
 
 def _latest_checkpoint(pattern):
-    files = sorted(
-        glob.glob(str(PROJECT_ROOT / "checkpoints" / pattern)),
-        key=lambda f: int(re.search(r"-(\d+)\.pt$", f).group(1)),
-    )
-    return files[-1] if files else None
+    # Берём самый свежий по времени модификации файла: счётчик итераций
+    # в имени может сбрасываться при старте новой фазы от весов
+    # (--init_weights), а mtime всегда отражает порядок сохранения.
+    files = glob.glob(str(PROJECT_ROOT / "checkpoints" / pattern))
+    return max(files, key=os.path.getmtime) if files else None
 
 
 def _try_add(entries, name, module_name, ckpt_pattern):
@@ -85,17 +86,34 @@ def norm_at(model, t, L, n_pts=4000):
     return _trapz(prob, x)
 
 
-def _build_and_compile(build_fn, compile_fn):
+def _build_and_compile(build_fn, compile_fn, ckpt=None):
     """
     Собирает модель и компилирует adam. Пробуем norm_penalty=True,
     фолбэк -- без него (на случай старых сигнатур).
+
+    Если рядом с чекпоинтом есть JSON-сайдкар (train_utils._save_sidecar),
+    архитектура и точность берутся из него -- иначе чекпоинты с нестандартной
+    сеткой (--width/--depth) не загрузятся.
     """
+    build_kwargs = {}
+    if ckpt is not None:
+        sidecar = Path(ckpt).with_suffix(".json")
+        if sidecar.exists():
+            import json
+            with open(sidecar, encoding="utf-8") as f:
+                meta = json.load(f)
+            build_kwargs = dict(
+                net_width=meta.get("width", 50),
+                net_depth=meta.get("depth", 5),
+            )
+            if meta.get("float64") or meta.get("lbfgs_float64"):
+                dde.config.set_default_float("float64")
     try:
-        model = build_fn(norm_penalty=True)
+        model = build_fn(norm_penalty=True, **build_kwargs)
         compile_fn(model, "adam", norm_penalty=True)
         return model
     except TypeError:
-        model = build_fn()
+        model = build_fn(**build_kwargs)
         compile_fn(model, "adam")
         return model
 
@@ -122,7 +140,7 @@ def main():
         print(f"\n=== {name} ===")
         print(f"  чекпоинт: {Path(ckpt).name}, L={L}, T={T}")
 
-        model = _build_and_compile(build_fn, compile_fn)
+        model = _build_and_compile(build_fn, compile_fn, ckpt)
         _load_weights(model, ckpt)
 
         ts = np.linspace(0.0, T, n_t)

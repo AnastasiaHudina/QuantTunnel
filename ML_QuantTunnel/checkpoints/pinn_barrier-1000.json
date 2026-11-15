@@ -1,0 +1,16 @@
+{
+  "module": "model.pinn_barrier",
+  "width": 50,
+  "depth": 5,
+  "num_domain": 4000,
+  "ic_weight": 10.0,
+  "bc_weight": 10.0,
+  "norm_weight": 100.0,
+  "float64": true,
+  "recipe": {
+    "adam_iter": 15000,
+    "lbfgs_iter": 2000,
+    "norm_iter": 500
+  },
+  "checkpoint": "pinn_barrier-1000.pt"
+}

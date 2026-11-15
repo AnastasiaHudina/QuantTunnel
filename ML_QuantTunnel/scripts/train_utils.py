@@ -1,0 +1,454 @@
+# scripts/train_utils.py
+"""
+Общая машинерия обучения PINN для Тестов 2-4 (scripts/2..4_train_*.py).
+
+Реализует рекомендации Отчёта 9 (02.11-08.11) по устранению недообучения:
+
+  Шаг 1 — больше итераций: 15000 Adam + 2000 L-BFGS без нормы
+          + 500 L-BFGS со штрафом за норму (значения по умолчанию).
+  Шаг 2 — больше ёмкость сети: --width 100 --depth 6.
+  Шаг 3 — выше вес IC: --ic_weight 100 (для Тестов 3-4).
+
+Дополнительно:
+  --float64 — L-BFGS в float32 упирается в точность и останавливается
+          через ~100-200 итераций (gtol=1e-8 недостижим в float32);
+          float64 снимает это ограничение (рекомендация docstring
+          DeepXDE set_LBFGS_options).
+  --init_weights — старт новой фазы от обученных весов без состояния
+          оптимизатора (аналог load_net_weights из model/).
+  --eval_only — только оценка сохранённого чекпоинта.
+
+Валидация теперь сравнивает D_PINN(T) с D_ref(T) — точным значением
+интеграла |Ψ|² за потенциалом в момент T из эталонного решателя
+(physics/reference_solver.py). Это физически корректная цель: точечная
+формула D(ε) — монохроматический предел, а пакет широкий и на конечном
+T ещё не вышел на асимптотику (см. checkpoints/reference_report.md).
+"""
+import os
+
+os.environ.setdefault("DDE_BACKEND", "pytorch")
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import deepxde as dde
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+try:
+    from tqdm.auto import tqdm
+    HAS_TQDM = True
+except ImportError:
+    HAS_TQDM = False
+
+from physics.reference_solver import simulate_tdse, transmission_from_psi
+
+try:
+    _trapz = np.trapezoid
+except AttributeError:
+    _trapz = np.trapz
+
+
+class TqdmCallback(dde.callbacks.Callback):
+    """Прогресс-бар tqdm, обновляемый на каждой итерации обучения."""
+
+    def __init__(self, total, desc="train"):
+        super().__init__()
+        self.total = total
+        self.desc = desc
+        self.pbar = None
+
+    def on_train_begin(self):
+        if HAS_TQDM:
+            self.pbar = tqdm(
+                total=self.total, desc=self.desc, unit="it",
+                leave=True, dynamic_ncols=True,
+                # В неинтерактивном логе (фоновый запуск) бар отключён,
+                # чтобы не раздувать лог тысячами строк прогресса.
+                disable=not sys.stderr.isatty(),
+            )
+
+    def on_epoch_end(self):
+        if self.pbar is not None:
+            self.pbar.update(1)
+
+    def on_train_end(self):
+        if self.pbar is not None:
+            self.pbar.close()
+            self.pbar = None
+
+
+def set_lbfgs(maxiter, maxls=25, gtol=1e-8, ftol=0.0):
+    """
+    Настройки L-BFGS. maxls ограничивает число line-search шагов на
+    итерацию (без него на плоской функции одна "итерация" может делать
+    сотни function evals). gtol/ftol — критерии остановки; в float32
+    gtol ниже ~1e-7 практически недостижим, поэтому для доводки
+    рекомендуется --float64.
+
+    ВАЖНО (обход бага DeepXDE 1.15): iter_per_step/fun_per_step
+    вычисляются в optimizers/config.py ОДИН РАЗ при импорте (по
+    умолчанию maxiter=15000 -> iter_per_step=1000) и НЕ пересчитываются
+    в set_LBFGS_options. Из-за этого torch.optim.LBFGS всегда получает
+    max_iter=1000: запрос "500 итераций" фактически выполнял 1000,
+    а малые значения maxiter не ускоряли запуск. Пересчитываем вручную.
+    """
+    dde.optimizers.config.set_LBFGS_options(
+        maxiter=maxiter, maxls=maxls, gtol=gtol, ftol=ftol,
+    )
+    opts = dde.optimizers.config.LBFGS_options
+    opts["iter_per_step"] = min(1000, opts["maxiter"])
+    opts["fun_per_step"] = (
+        opts["maxfun"] * opts["iter_per_step"] // opts["maxiter"]
+    )
+
+
+def train_with_bar(model, total, desc, display_every, optimizer_type,
+                   extra_callbacks=None):
+    """Обёртка над model.train() с прогресс-баром и таймингом."""
+    cb_list = [TqdmCallback(total, desc)]
+    if extra_callbacks:
+        cb_list.extend(extra_callbacks)
+    t0 = time.time()
+
+    if optimizer_type == "adam":
+        model.train(
+            iterations=total,
+            callbacks=cb_list,
+            display_every=display_every,
+        )
+    else:  # L-BFGS: лимит задаётся через set_LBFGS_options
+        model.train(
+            callbacks=cb_list,
+            display_every=display_every,
+        )
+
+    elapsed = time.time() - t0
+    rate = total / elapsed if elapsed > 0 else float("inf")
+    print(f"  прошло {elapsed:.1f} с ({rate:.1f} итераций/с)")
+
+
+def base_parser(description):
+    """CLI со всеми параметрами рецепта обучения (Отчёт 9)."""
+    p = argparse.ArgumentParser(description=description)
+    p.add_argument("--adam_iter", type=int, default=15000,
+                   help="итераций Adam, фаза 1 (Отчёт 9: 15000)")
+    p.add_argument("--lbfgs_iter", type=int, default=2000,
+                   help="итераций L-BFGS без нормы, фаза 2 (Отчёт 9: 2000)")
+    p.add_argument("--norm_iter", type=int, default=500,
+                   help="итераций L-BFGS со штрафом за норму, фаза 3")
+    p.add_argument("--width", type=int, default=50,
+                   help="ширина скрытых слоёв (Шаг 2: 100)")
+    p.add_argument("--depth", type=int, default=5,
+                   help="число скрытых слоёв (Шаг 2: 6)")
+    p.add_argument("--ic_weight", type=float, default=10.0,
+                   help="λ_IC (Шаг 3: 100 для Тестов 3-4)")
+    p.add_argument("--bc_weight", type=float, default=10.0,
+                   help="λ_BC")
+    p.add_argument("--norm_weight", type=float, default=100.0,
+                   help="λ_norm в фазе 3")
+    p.add_argument("--num_domain", type=int, default=None,
+                   help="точек коллокации (по умолчанию из конфигурации теста)")
+    p.add_argument("--lr", type=float, default=1e-3,
+                   help="learning rate Adam")
+    p.add_argument("--maxls", type=int, default=25,
+                   help="макс. line-search шагов на итерацию L-BFGS")
+    p.add_argument("--float64", action="store_true",
+                   help="считать всё в float64 (точнее L-BFGS, медленнее Adam)")
+    p.add_argument("--lbfgs_float64", action="store_true",
+                   help="Adam в float32 (быстро), L-BFGS в float64 (точно): "
+                        "перед фазой 2 модель пересобирается в float64 "
+                        "с переносом весов")
+    p.add_argument("--norm_slices", type=int, default=8,
+                   help="число срезов t для штрафа за норму (больше = "
+                        "плотнее контроль нормы между узлами)")
+    p.add_argument("--norm_nx", type=int, default=400,
+                   help="точек по x в каждом срезе штрафа за норму")
+    p.add_argument("--init_weights", type=str, default=None,
+                   help="путь к чекпоинту: загрузить только веса сети")
+    p.add_argument("--eval_only", type=str, default=None,
+                   help="путь к чекпоинту: только оценка, без обучения")
+    p.add_argument("--tag", type=str, default="",
+                   help="суффикс имени чекпоинта, например _v2")
+    p.add_argument("--seed", type=int, default=0)
+    return p
+
+
+def _save_sidecar(ckpt_path, cfg, args):
+    """JSON рядом с чекпоинтом: архитектура и рецепт (для 7_visualize)."""
+    meta = {
+        "module": cfg["module"].__name__,
+        "width": args.width,
+        "depth": args.depth,
+        "num_domain": args.num_domain if args.num_domain is not None
+        else cfg["num_domain_default"],
+        "ic_weight": args.ic_weight,
+        "bc_weight": args.bc_weight,
+        "norm_weight": args.norm_weight,
+        "float64": bool(args.float64),
+        "lbfgs_float64": bool(args.lbfgs_float64),
+        "norm_slices": args.norm_slices,
+        "norm_nx": args.norm_nx,
+        "recipe": {
+            "adam_iter": args.adam_iter,
+            "lbfgs_iter": args.lbfgs_iter,
+            "norm_iter": args.norm_iter,
+        },
+        "checkpoint": Path(ckpt_path).name,
+    }
+    sidecar = Path(ckpt_path).with_suffix(".json")
+    with open(sidecar, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+
+def evaluate(model, cfg, args, ckpt_path=None):
+    """
+    Оценка модели: норма, D_PINN(t) против D_ref(t) из эталонного решателя.
+
+    Критерии (docs/validation_plan.md + уточнение Отчёта 9):
+      - max_t |norm(t) - 1| < 1e-3 (Тест 5, на всём горизонте);
+      - |D_PINN(T) - D_ref(T)| < d_criterion (0.05 для Тестов 2-3,
+        0.10 для Теста 4). D_ref(T) — точное значение в момент T.
+    """
+    mod = cfg["module"]
+    L, T = mod.L, mod.T
+    x_start = cfg["x_start"]
+
+    print()
+    print("=" * 70)
+    print(f"РЕЗУЛЬТАТЫ: {cfg['title']}")
+    print("=" * 70)
+
+    # --- Эталон: D_ref(t) из классического решателя ---
+    print("Считаю эталон D_ref(t) (split-operator FFT)...")
+    ts = np.arange(0.0, T + 0.5, 1.0)
+    ref = simulate_tdse(
+        cfg["v_func"], mod.X0, mod.B, mod.EPS, T,
+        L_box=2.5 * L, nx=8192, dt=0.002, snapshot_times=ts,
+    )
+    D_ref = {
+        float(t): transmission_from_psi(ref["x"], ref["snapshots"][float(t)],
+                                        x_start, L)
+        for t in ts
+    }
+    D_ref_T = D_ref[float(T)]
+
+    D_point = cfg["D_point"]
+    D_packet = cfg["D_packet"]
+    print(f"\nD точечный (монохром.) = {D_point:.6f}  [справочно]")
+    print(f"D_packet (асимптотика) = {D_packet:.6f}  [справочно]")
+    print(f"D_ref(T={T})           = {D_ref_T:.6f}  [ЦЕЛЬ]")
+
+    x_test = np.linspace(-L, L, 4000)
+    header = ("| t | норма | D_PINN | D_ref(t) | \\|ΔD\\| |")
+    sep = "|---|---|---|---|---|"
+
+    md_lines = [
+        f"# {cfg['title']}\n",
+        f"Параметры: x0={mod.X0}, b={mod.B}, ε={mod.EPS:.6f}, "
+        f"L={L}, T={T}\n",
+    ]
+    if ckpt_path is not None:
+        md_lines.append(f"Чекпоинт: `{Path(ckpt_path).name}`\n")
+    md_lines += [
+        f"- D точечный = {D_point:.6f} (справочно)",
+        f"- D_packet = {D_packet:.6f} (асимптотика t→∞, справочно)",
+        f"- **D_ref(T) = {D_ref_T:.6f}** — цель (эталонный решатель, "
+        f"учитывает спектр пакета и конечность T)",
+        "",
+        header,
+        sep,
+    ]
+    print()
+    print(header)
+    print(sep)
+
+    norms = []
+    D_T = None
+    for t_val in ts:
+        X = np.column_stack([x_test, np.full_like(x_test, t_val)])
+        y_pred = model.predict(X)
+        prob = y_pred[:, 0] ** 2 + y_pred[:, 1] ** 2
+        norm = _trapz(prob, x_test)
+        norms.append(norm)
+
+        D_pinn = cfg["transmission"](model, t=float(t_val),
+                                     x_start=x_start, x_end=L)
+        d_err = abs(D_pinn - D_ref[float(t_val)])
+        row = (f"| {t_val:.0f} | {norm:.4f} | {D_pinn:.4f} | "
+               f"{D_ref[float(t_val)]:.4f} | {d_err:.4f} |")
+        print(row)
+        md_lines.append(row)
+        if float(t_val) == float(T):
+            D_T = D_pinn
+
+    norm_dev_max = float(np.max(np.abs(np.array(norms) - 1.0)))
+    d_T_err = abs(D_T - D_ref_T)
+    ok_norm = norm_dev_max < 1e-3
+    ok_D = d_T_err < cfg["d_criterion"]
+    passed = ok_norm and ok_D
+
+    summary = [
+        "",
+        f"**При t = T = {T}:**",
+        f"- `max|norm - 1| = {norm_dev_max:.4e}` (критерий: < 1e-3) — "
+        f"{'OK' if ok_norm else 'FAIL'}",
+        f"- `|D_PINN - D_ref(T)| = {d_T_err:.4f}` "
+        f"(критерий: < {cfg['d_criterion']}) — {'OK' if ok_D else 'FAIL'}",
+        f"- справочно: `|D_PINN - D_packet| = {abs(D_T - D_packet):.4f}`, "
+        f"`|D_PINN - D_точечный| = {abs(D_T - D_point):.4f}`",
+        "",
+        f"**РЕЗУЛЬТАТ: {'ПРОЙДЕН' if passed else 'НЕ ПРОЙДЕН'}**",
+    ]
+    print()
+    for line in summary:
+        print(line)
+    md_lines += summary
+
+    md_path = PROJECT_ROOT / "checkpoints" / cfg["report_name"]
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(md_lines))
+    print(f"\nОтчёт сохранён в {md_path}")
+    return passed
+
+
+def run_training(cfg, args):
+    """
+    Полный цикл: фазы 1-3 + сохранение + оценка.
+
+    cfg — словарь конфигурации теста (см. scripts/2_train_barrier.py):
+        title, module, ckpt_prefix, report_name, x_start,
+        D_point, D_packet, d_criterion, v_func, transmission,
+        num_domain_default.
+    """
+    checkpoints_dir = PROJECT_ROOT / "checkpoints"
+    checkpoints_dir.mkdir(exist_ok=True)
+
+    if args.float64:
+        dde.config.set_default_float("float64")
+        print("Режим float64 (точнее L-BFGS, медленнее Adam).")
+
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    mod = cfg["module"]
+    num_domain = (args.num_domain if args.num_domain is not None
+                  else cfg["num_domain_default"])
+
+    print("=" * 70)
+    print(cfg["title"])
+    print("=" * 70)
+    print(f"x0={mod.X0}, b={mod.B}, ε={mod.EPS:.6f}, L={mod.L}, T={mod.T}")
+    print(f"Сеть: [{args.width}]*{args.depth}, λ_IC={args.ic_weight}, "
+          f"λ_BC={args.bc_weight}, λ_norm={args.norm_weight}, "
+          f"num_domain={num_domain}")
+    print(f"Рецепт: {args.adam_iter} Adam + {args.lbfgs_iter} L-BFGS "
+          f"+ {args.norm_iter} L-BFGS(norm)")
+    if not HAS_TQDM:
+        print("(!) tqdm не установлен, прогресс-бар отключён.")
+    print()
+
+    build_kwargs = dict(
+        num_domain=num_domain,
+        net_width=args.width,
+        net_depth=args.depth,
+    )
+    compile_kwargs = dict(
+        ic_weight=args.ic_weight,
+        bc_weight=args.bc_weight,
+    )
+
+    # ------------------------------------------------------------------
+    # eval_only: только оценка чекпоинта
+    # ------------------------------------------------------------------
+    if args.eval_only:
+        model = mod.build_model(norm_penalty=True, **build_kwargs)
+        mod.compile_model(model, "adam", norm_penalty=True,
+                          norm_penalty_weight=args.norm_weight,
+                          **compile_kwargs)
+        mod.load_net_weights(model, args.eval_only)
+        print(f"Веса загружены из {args.eval_only} (без обучения).")
+        evaluate(model, cfg, args, ckpt_path=args.eval_only)
+        return
+
+    # ------------------------------------------------------------------
+    # Фазы 1-2: модель БЕЗ norm_penalty (быстрее: нет 6400 точек нормы)
+    # ------------------------------------------------------------------
+    print("Собираем модель без norm_penalty (фазы 1-2)...")
+    model_plain = mod.build_model(**build_kwargs)
+
+    if args.init_weights:
+        mod.load_net_weights(model_plain, args.init_weights)
+        print(f"Веса инициализированы из {args.init_weights}.")
+
+    if args.adam_iter > 0:
+        print(f"\n=== ФАЗА 1: Adam ({args.adam_iter} итераций) ===")
+        mod.compile_model(model_plain, "adam", lr=args.lr,
+                          norm_penalty=False, **compile_kwargs)
+        train_with_bar(model_plain, total=args.adam_iter,
+                       desc="Фаза 1 (Adam)", display_every=500,
+                       optimizer_type="adam")
+
+    if args.lbfgs_iter > 0 or args.norm_iter > 0:
+        if args.lbfgs_float64 and not args.float64:
+            # Adam отработал в float32; для L-BFGS пересобираем модель
+            # в float64 и переносим веса (load_state_dict кастует dtype).
+            dde.config.set_default_float("float64")
+            model_f64 = mod.build_model(**build_kwargs)
+            model_f64.net.load_state_dict(model_plain.net.state_dict())
+            model_plain = model_f64
+            print("\nПереключение в float64 для L-BFGS (веса перенесены).")
+
+    if args.lbfgs_iter > 0:
+        print(f"\n=== ФАЗА 2: L-BFGS без нормы "
+              f"({args.lbfgs_iter} итераций, maxls={args.maxls}) ===")
+        set_lbfgs(maxiter=args.lbfgs_iter, maxls=args.maxls)
+        mod.compile_model(model_plain, "L-BFGS",
+                          norm_penalty=False, **compile_kwargs)
+        train_with_bar(model_plain, total=args.lbfgs_iter,
+                       desc="Фаза 2 (L-BFGS)", display_every=100,
+                       optimizer_type="lbfgs")
+
+    save_path = str(checkpoints_dir / f"{cfg['ckpt_prefix']}{args.tag}")
+    intermediate = model_plain.save(save_path)
+    print(f"\nПромежуточный чекпоинт (фазы 1-2): {intermediate}")
+
+    # ------------------------------------------------------------------
+    # Фаза 3: модель С norm_penalty, веса переносим из model_plain
+    # ------------------------------------------------------------------
+    print("\nСобираем модель с norm_penalty (фаза 3)...")
+    model = mod.build_model(
+        norm_penalty=True,
+        norm_penalty_slices=args.norm_slices,
+        norm_penalty_nx=args.norm_nx,
+        **build_kwargs,
+    )
+    model.net.load_state_dict(model_plain.net.state_dict())
+    print("Веса перенесены из model_plain.")
+
+    # Компелируем всегда (даже если norm_iter=0): model.save() требует
+    # наличия оптимизатора.
+    set_lbfgs(maxiter=max(args.norm_iter, 1), maxls=args.maxls)
+    mod.compile_model(model, "L-BFGS",
+                      norm_penalty=True,
+                      norm_penalty_weight=args.norm_weight,
+                      **compile_kwargs)
+    if args.norm_iter > 0:
+        print(f"\n=== ФАЗА 3: L-BFGS со штрафом за норму "
+              f"({args.norm_iter} итераций, λ_norm={args.norm_weight}) ===")
+        train_with_bar(model, total=args.norm_iter,
+                       desc="Фаза 3 (L-BFGS+norm)", display_every=50,
+                       optimizer_type="lbfgs")
+
+    final_path = model.save(save_path)
+    _save_sidecar(final_path, cfg, args)
+    print(f"\nМодель сохранена: {final_path}")
+
+    evaluate(model, cfg, args, ckpt_path=final_path)

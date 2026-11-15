@@ -58,6 +58,11 @@ import numpy as np
 
 from physics.constants import h_planck, m
 
+try:
+    _trapz = np.trapezoid
+except AttributeError:
+    _trapz = np.trapz
+
 
 def k_free(eps):
     """
@@ -182,6 +187,110 @@ def D_well(eps, U0, a):
     k2 = np.sqrt(2.0 * m * np.asarray(eps + U0)) / h_planck
     factor = (k1 ** 2 - k2 ** 2) ** 2 / (4.0 * k1 ** 2 * k2 ** 2)
     return 1.0 / (1.0 + factor * np.sin(2.0 * k2 * a) ** 2)
+
+
+def D_barrier(eps, W, d):
+    """
+    Коэффициент прохождения для барьера при произвольной энергии ε > 0.
+
+    Векторизованный диспетчер: при ε < W использует формулу туннелирования
+    D_barrier_below_W, при ε > W — надбарьерную D_barrier_above_W.
+    В точке ε = W обе формулы имеют особенность (κ=0 или k₂=0), но предел
+    существует и равен
+
+        D(ε=W) = 1 / (1 + k²d²/4),   k = √(2mW)/ħ.
+
+    Нужен для усреднения по спектру пакета: гауссов пакет с средней
+    энергией ε имеет компоненты как ниже, так и выше барьера.
+
+    Источник: предел формул (5) задачи 5.4 и (8) задачи 5.2 [2] при ε→W.
+    """
+    eps = np.asarray(eps, dtype=float)
+    W = np.asarray(W, dtype=float)
+    d = np.asarray(d, dtype=float)
+
+    below = eps < W
+    above = eps > W
+    at_w = ~(below | above)
+
+    # Вычисляем безопасно: в "чужих" областях подставляем заведомо
+    # положительные аргументы, чтобы не ловить NaN от sqrt, и берём
+    # результат только из своей области.
+    eps_b = np.where(below, eps, 0.5 * W)
+    eps_a = np.where(above, eps, 1.5 * W)
+
+    D = np.empty_like(eps)
+    D[below] = D_barrier_below_W(eps_b[below], W, d)
+    D[above] = D_barrier_above_W(eps_a[above], W, d)
+    if np.any(at_w):
+        k_w = np.sqrt(2.0 * m * W) / h_planck
+        D[at_w] = 1.0 / (1.0 + (k_w * d) ** 2 / 4.0)
+    return D
+
+
+def D_packet_generic(eps, b, D_of_eps, n_pts=4000, n_sigma=4.0):
+    """
+    Усреднённый по спектру гауссова пакета коэффициент прохождения.
+
+    Пакет с параметрами (x0, b, ε) имеет импульсное распределение
+    |a(p)|² ∝ exp(-(p-p0)²/(2σ_p²)), p0 = √(2mε), σ_p = ħ/(√2·b).
+    Асимптотическая (t→∞) вероятность прохождения — среднее D по этому
+    распределению:
+
+        D_packet = ∫ dp |a(p)|² D(p²/2m) / ∫ dp |a(p)|².
+
+    ВАЖНО: компоненты с p ≤ 0 летят влево, прочь от потенциала, и в
+    прошедшую часть не попадают — их вклад маскируется нулём (формулы D
+    описывают рассеяние слева-направо). При b=1 поправка мала, но делает
+    результат физически корректным.
+
+    Параметры
+    ---------
+    eps : float
+        Средняя энергия пакета.
+    b : float
+        Ширина пакета.
+    D_of_eps : callable
+        Векторизованная функция D(ε) для монохроматической волны
+        (например, D_barrier или D_well).
+    n_pts, n_sigma : int, float
+        Сетка по импульсу: ±n_sigma·σ_p вокруг p0, n_pts узлов.
+
+    Возвращает
+    ----------
+    D_packet : float
+        Асимптотический коэффициент прохождения пакета.
+    """
+    p0 = np.sqrt(2.0 * m * eps)
+    sigma_p = h_planck / (np.sqrt(2.0) * b)
+    p_arr = np.linspace(p0 - n_sigma * sigma_p, p0 + n_sigma * sigma_p, n_pts)
+    weight = np.exp(-0.5 * ((p_arr - p0) / sigma_p) ** 2)
+    eps_arr = p_arr ** 2 / (2.0 * m)
+
+    D_arr = np.where(p_arr > 0.0, D_of_eps(eps_arr), 0.0)
+
+    num = _trapz(weight * D_arr, p_arr)
+    den = _trapz(weight, p_arr)
+    return float(num / den)
+
+
+def D_packet_barrier(eps, b, W, d):
+    """
+    D_packet для прямоугольного барьера (оба режима, ε < W и ε > W).
+
+    См. D_packet_generic и D_barrier.
+    """
+    return D_packet_generic(eps, b, lambda e: D_barrier(e, W, d))
+
+
+def D_packet_well(eps, b, U0, a):
+    """
+    D_packet для прямоугольной ямы (ε > 0).
+
+    Перенесено из scripts/4_train_well.py (D_packet_numeric) в physics/,
+    чтобы переиспользовать во всех скриптах валидации.
+    """
+    return D_packet_generic(eps, b, lambda e: D_well(e, U0, a))
 
 
 def resonance_energies(U0, a, n_max=5):

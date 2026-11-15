@@ -129,11 +129,13 @@ def build_norm_penalty_bc(n_slices, nx_slice, offset):
 
 
 def build_model(num_domain=4000, num_boundary=400, num_initial=400,
-                 norm_penalty=False, norm_penalty_slices=8, norm_penalty_nx=400):
+                 norm_penalty=False, norm_penalty_slices=8, norm_penalty_nx=400,
+                 net_width=50, net_depth=5):
     """Собирает dde.Model для теста свободного движения.
 
     norm_penalty: если True, добавляет мягкое ограничение на сохранение
     нормы (см. build_norm_penalty_bc) как дополнительный член в icbcs.
+    net_width/net_depth: ёмкость сети (по умолчанию [50]*5, как в плане).
     """
 
     ok, info = check_L_sufficient(L=L, x0=X0, b=B, eps=EPS, T=T)
@@ -193,13 +195,15 @@ def build_model(num_domain=4000, num_boundary=400, num_initial=400,
     )
 
     # Архитектура из плана проекта: вход (x,t), 5 скрытых слоёв по 50, tanh.
-    net = dde.nn.FNN([2] + [50] * 5 + [2], "tanh", "Glorot uniform")
+    net = dde.nn.FNN([2] + [net_width] * net_depth + [2], "tanh",
+                     "Glorot uniform")
 
     model = dde.Model(data, net)
     return model
 
 
-def compile_model(model, optimizer="adam", lr=1e-3, norm_penalty=False, norm_penalty_weight=100.0):
+def compile_model(model, optimizer="adam", lr=1e-3, norm_penalty=False,
+                  norm_penalty_weight=100.0, ic_weight=10.0, bc_weight=10.0):
     # Порядок потерь в TimePDE: [pde_u, pde_v, ic_u, ic_v, bc_u, bc_v, (norm)].
     # λ_IC = λ_BC = 10, как в карточке проекта (усиливаем IC/BC).
     #
@@ -209,7 +213,7 @@ def compile_model(model, optimizer="adam", lr=1e-3, norm_penalty=False, norm_pen
     # предыдущем compile(). Это обнаружено при разборе того, почему три
     # прошлых раунда доводки L-BFGS в scripts/train_free_particle.py
     # фактически обучались с равными весами, а не с λ_IC=λ_BC=10.
-    loss_weights = [1, 1, 10, 10, 10, 10]
+    loss_weights = [1, 1, ic_weight, ic_weight, bc_weight, bc_weight]
     if norm_penalty:
         loss_weights.append(norm_penalty_weight)
     model.compile(optimizer, lr=lr, loss_weights=loss_weights)
