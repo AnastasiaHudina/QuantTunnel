@@ -175,16 +175,108 @@ def pretrain_on_reference(cfg, args):
     Xt = torch.tensor(X, dtype=dtype)
     Yt = torch.tensor(Y, dtype=dtype)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+    dx = xg[1] - xg[0]
+    lam_norm = args.pretrain_norm_weight
     t0 = time.time()
     for i in range(args.pretrain_iter):
         pred = net(Xt)
-        loss = torch.mean((pred - Yt) ** 2)
+        mse = torch.mean((pred - Yt) ** 2)
+        # Штраф за норму на каждом t-срезе (данные сгруппированы по t,
+        # по nx точек на срез): integral |Ψ|² dx должен быть 1.
+        prob = (pred[:, 0] ** 2 + pred[:, 1] ** 2).reshape(nt, nx)
+        integral = dx * (prob.sum(dim=1) - 0.5 * (prob[:, 0] + prob[:, -1]))
+        norm_loss = torch.mean((integral - 1.0) ** 2)
+        loss = mse + lam_norm * norm_loss
         opt.zero_grad()
         loss.backward()
         opt.step()
         if i % 1000 == 0 or i == args.pretrain_iter - 1:
-            print(f"  шаг {i:6d}  MSE = {loss.item():.3e}")
+            print(f"  шаг {i:6d}  MSE = {mse.item():.3e}  "
+                  f"norm_dev = {norm_loss.item():.3e}")
     print(f"  предобучение заняло {time.time() - t0:.1f} с")
+    return net.state_dict()
+
+
+def finetune_physics(cfg, args, state_dict):
+    """
+    Совместное дообучение: якорь на эталонных данных + норма + PDE-невязка.
+
+    Чистое PDE-дообучение утаскивает предобученную модель обратно в яму
+    полного отражения (гладкое отражающее решение имеет меньшую PDE-
+    невязку, чем осциллирующее истинное). Поэтому PDE-лосс комбинируется
+    с якорем на эталонных данных (удерживает D) и штрафом за норму.
+    PDE-невязка считается через autograd (стандартный PINN-приём).
+
+    Возвращает state_dict дообученной сети.
+    """
+    mod = cfg["module"]
+    L, T = mod.L, mod.T
+    nx, nt = args.pretrain_nx, args.pretrain_nt
+    ts = np.linspace(0.0, T, nt)
+    ref = simulate_tdse(cfg["v_func"], mod.X0, mod.B, mod.EPS, T,
+                        L_box=2.5 * L, nx=4096, dt=0.002, snapshot_times=ts)
+    xg = np.linspace(-L, L, nx)
+    X_list, Y_list = [], []
+    for t in ts:
+        psi = ref["snapshots"][float(t)]
+        X_list.append(np.column_stack([xg, np.full(nx, t)]))
+        Y_list.append(np.column_stack([np.interp(xg, ref["x"], psi.real),
+                                       np.interp(xg, ref["x"], psi.imag)]))
+    X = np.vstack(X_list)
+    Y = np.vstack(Y_list)
+
+    # Коллокационные точки для PDE (фиксированный seed).
+    rng = np.random.default_rng(args.seed)
+    Nc = args.num_domain if args.num_domain else 4000
+    Xc_np = np.column_stack([rng.uniform(-L, L, Nc), rng.uniform(0, T, Nc)])
+    Vc_np = np.asarray(cfg["v_func"](Xc_np[:, 0]), dtype=float).reshape(-1, 1)
+
+    net = build_net(args.width, args.depth, args.fourier_m, args.fourier_sigma)
+    net.load_state_dict(state_dict)
+    dtype = config.real(torch)
+    Xt = torch.tensor(X, dtype=dtype)
+    Yt = torch.tensor(Y, dtype=dtype)
+    Xc = torch.tensor(Xc_np, dtype=dtype)
+    Vc = torch.tensor(Vc_np, dtype=dtype)
+    dx = xg[1] - xg[0]
+    coeff = 0.5  # ħ/(2m) = 0.5
+
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=args.finetune_iter, eta_min=args.lr * 0.05)
+    print(f"\n=== ФАЗА 0b: совместное дообучение "
+          f"({args.finetune_iter} итераций, data+norm+PDE) ===")
+    t0 = time.time()
+    for i in range(args.finetune_iter):
+        pred = net(Xt)
+        mse = torch.mean((pred - Yt) ** 2)
+        prob = (pred[:, 0] ** 2 + pred[:, 1] ** 2).reshape(nt, nx)
+        integral = dx * (prob.sum(dim=1) - 0.5 * (prob[:, 0] + prob[:, -1]))
+        norm_loss = torch.mean((integral - 1.0) ** 2)
+
+        # PDE-невязка через autograd.
+        Xc_g = Xc.clone().requires_grad_(True)
+        y = net(Xc_g)
+        u, v = y[:, 0:1], y[:, 1:2]
+        gu = torch.autograd.grad(u.sum(), Xc_g, create_graph=True)[0]
+        gv = torch.autograd.grad(v.sum(), Xc_g, create_graph=True)[0]
+        du_xx = torch.autograd.grad(gu[:, 0].sum(), Xc_g, create_graph=True)[0][:, 0:1]
+        dv_xx = torch.autograd.grad(gv[:, 0].sum(), Xc_g, create_graph=True)[0][:, 0:1]
+        eq_u = gu[:, 1:2] + coeff * dv_xx - Vc * v
+        eq_v = gv[:, 1:2] - coeff * du_xx + Vc * u
+        pde_loss = torch.mean(eq_u ** 2 + eq_v ** 2)
+
+        loss = (args.data_weight * mse
+                + args.pretrain_norm_weight * norm_loss
+                + pde_loss)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        sched.step()
+        if i % 1000 == 0 or i == args.finetune_iter - 1:
+            print(f"  шаг {i:6d}  MSE={mse.item():.2e}  "
+                  f"norm={norm_loss.item():.2e}  PDE={pde_loss.item():.2e}")
+    print(f"  дообучение заняло {time.time() - t0:.1f} с")
     return net.state_dict()
 
 
@@ -242,10 +334,18 @@ def base_parser(description):
                         "полного отражения)")
     p.add_argument("--pretrain_iter", type=int, default=5000,
                    help="итераций предобучения на эталоне")
-    p.add_argument("--pretrain_nx", type=int, default=80,
-                   help="точек по x в обучающей сетке предобучения")
-    p.add_argument("--pretrain_nt", type=int, default=40,
-                   help="точек по t в обучающей сетке предобучения")
+    p.add_argument("--pretrain_nx", type=int, default=400,
+                   help="точек по x в сетке предобучения (мелкая сетка "
+                        "разрешает узкий пакет, dx << sigma)")
+    p.add_argument("--pretrain_nt", type=int, default=80,
+                   help="точек по t в сетке предобучения")
+    p.add_argument("--pretrain_norm_weight", type=float, default=10.0,
+                   help="вес штрафа за норму в фазе 0")
+    p.add_argument("--finetune_iter", type=int, default=0,
+                   help="фаза 0b: совместное дообучение data+norm+PDE "
+                        "после предобучения (0 — выключено)")
+    p.add_argument("--data_weight", type=float, default=1.0,
+                   help="вес якоря на эталонных данных в фазе 0b")
     p.add_argument("--init_weights", type=str, default=None,
                    help="путь к чекпоинту: загрузить только веса сети")
     p.add_argument("--eval_only", type=str, default=None,
@@ -510,6 +610,8 @@ def run_training(cfg, args):
 
     if args.pretrain_ref:
         sd = pretrain_on_reference(cfg, args)
+        if args.finetune_iter > 0:
+            sd = finetune_physics(cfg, args, sd)
         model_plain.net.load_state_dict(sd)
         print("Веса предобучены на эталоне (фаза 0).")
     elif args.init_weights:
