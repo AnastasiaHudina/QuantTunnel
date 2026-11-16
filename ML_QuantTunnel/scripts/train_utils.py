@@ -175,6 +175,8 @@ def pretrain_on_reference(cfg, args):
     Xt = torch.tensor(X, dtype=dtype)
     Yt = torch.tensor(Y, dtype=dtype)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=args.pretrain_iter, eta_min=args.lr * 0.02)
     dx = xg[1] - xg[0]
     lam_norm = args.pretrain_norm_weight
     t0 = time.time()
@@ -190,6 +192,7 @@ def pretrain_on_reference(cfg, args):
         opt.zero_grad()
         loss.backward()
         opt.step()
+        sched.step()
         if i % 1000 == 0 or i == args.pretrain_iter - 1:
             print(f"  шаг {i:6d}  MSE = {mse.item():.3e}  "
                   f"norm_dev = {norm_loss.item():.3e}")
