@@ -49,6 +49,8 @@ except ImportError:
     HAS_TQDM = False
 
 from physics.reference_solver import simulate_tdse, transmission_from_psi
+from model.net_utils import build_net
+from deepxde import config
 
 try:
     _trapz = np.trapezoid
@@ -135,6 +137,57 @@ def train_with_bar(model, total, desc, display_every, optimizer_type,
     print(f"  прошло {elapsed:.1f} с ({rate:.1f} итераций/с)")
 
 
+def pretrain_on_reference(cfg, args):
+    """
+    Супервизорное предобучение сети на эталонном решении Ψ_ref(x,t).
+
+    Мотивация: чистый PINN-лосс застревает в яме «полного отражения»
+    (прошедшая волна мала по амплитуде, её вклад в PDE-невязку ничтожен,
+    и оптимизатор её игнорирует). Предобучение на точном решении даёт
+    сети правильную структуру прошедшей волны сразу; последующие
+    PDE-фазы доводят невязку до малой (модель становится настоящим PINN).
+    На инференсе эталон не используется — модель остаётся мгновенной
+    нейросетью. Эталон генерируется офлайн (physics/reference_solver.py).
+
+    Возвращает state_dict обученной сети (float32).
+    """
+    mod = cfg["module"]
+    L, T = mod.L, mod.T
+    nx, nt = args.pretrain_nx, args.pretrain_nt
+    ts = np.linspace(0.0, T, nt)
+    print(f"\n=== ФАЗА 0: предобучение на эталоне "
+          f"({args.pretrain_iter} итераций, {nx}x{nt} точек) ===")
+    ref = simulate_tdse(cfg["v_func"], mod.X0, mod.B, mod.EPS, T,
+                        L_box=2.5 * L, nx=4096, dt=0.002, snapshot_times=ts)
+    xg = np.linspace(-L, L, nx)
+    X_list, Y_list = [], []
+    for t in ts:
+        psi = ref["snapshots"][float(t)]
+        u = np.interp(xg, ref["x"], psi.real)
+        v = np.interp(xg, ref["x"], psi.imag)
+        X_list.append(np.column_stack([xg, np.full(nx, t)]))
+        Y_list.append(np.column_stack([u, v]))
+    X = np.vstack(X_list)
+    Y = np.vstack(Y_list)
+
+    net = build_net(args.width, args.depth, args.fourier_m, args.fourier_sigma)
+    dtype = config.real(torch)
+    Xt = torch.tensor(X, dtype=dtype)
+    Yt = torch.tensor(Y, dtype=dtype)
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+    t0 = time.time()
+    for i in range(args.pretrain_iter):
+        pred = net(Xt)
+        loss = torch.mean((pred - Yt) ** 2)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        if i % 1000 == 0 or i == args.pretrain_iter - 1:
+            print(f"  шаг {i:6d}  MSE = {loss.item():.3e}")
+    print(f"  предобучение заняло {time.time() - t0:.1f} с")
+    return net.state_dict()
+
+
 def base_parser(description):
     """CLI со всеми параметрами рецепта обучения (Отчёт 9)."""
     p = argparse.ArgumentParser(description=description)
@@ -183,6 +236,16 @@ def base_parser(description):
     p.add_argument("--norm_weight_early", type=float, default=10.0,
                    help="вес нормы в фазах 1-2 при --norm_all_phases "
                         "(мягкий, чтобы не подавить обучение волны)")
+    p.add_argument("--pretrain_ref", action="store_true",
+                   help="фаза 0: супервизорное предобучение на эталонном "
+                        "решении Ψ_ref перед PDE-фазами (выход из ямы "
+                        "полного отражения)")
+    p.add_argument("--pretrain_iter", type=int, default=5000,
+                   help="итераций предобучения на эталоне")
+    p.add_argument("--pretrain_nx", type=int, default=80,
+                   help="точек по x в обучающей сетке предобучения")
+    p.add_argument("--pretrain_nt", type=int, default=40,
+                   help="точек по t в обучающей сетке предобучения")
     p.add_argument("--init_weights", type=str, default=None,
                    help="путь к чекпоинту: загрузить только веса сети")
     p.add_argument("--eval_only", type=str, default=None,
@@ -211,6 +274,8 @@ def _save_sidecar(ckpt_path, cfg, args):
         "fourier_m": args.fourier_m,
         "fourier_sigma": args.fourier_sigma,
         "norm_all_phases": bool(args.norm_all_phases),
+        "pretrain_ref": bool(args.pretrain_ref),
+        "pretrain_iter": args.pretrain_iter if args.pretrain_ref else 0,
         "recipe": {
             "adam_iter": args.adam_iter,
             "lbfgs_iter": args.lbfgs_iter,
@@ -443,7 +508,11 @@ def run_training(cfg, args):
           f"{'да, weight=' + str(args.norm_weight_early) if norm_early else 'нет'})...")
     model_plain = mod.build_model(**norm_kwargs, **build_kwargs)
 
-    if args.init_weights:
+    if args.pretrain_ref:
+        sd = pretrain_on_reference(cfg, args)
+        model_plain.net.load_state_dict(sd)
+        print("Веса предобучены на эталоне (фаза 0).")
+    elif args.init_weights:
         mod.load_net_weights(model_plain, args.init_weights)
         print(f"Веса инициализированы из {args.init_weights}.")
 
@@ -480,6 +549,13 @@ def run_training(cfg, args):
                        optimizer_type="lbfgs")
 
     save_path = str(checkpoints_dir / f"{cfg['ckpt_prefix']}{args.tag}")
+    if model_plain.opt is None:
+        # Все фазы 1-2 пропущены (например, только предобучение) —
+        # компилируем, чтобы model.save() имел оптимизатор.
+        mod.compile_model(model_plain, "adam", lr=args.lr,
+                          norm_penalty=norm_early,
+                          norm_penalty_weight=args.norm_weight_early,
+                          **compile_kwargs)
     intermediate = model_plain.save(save_path)
     print(f"\nПромежуточный чекпоинт (фазы 1-2): {intermediate}")
 
