@@ -171,6 +171,10 @@ def pretrain_on_reference(cfg, args):
     Y = np.vstack(Y_list)
 
     net = build_net(args.width, args.depth, args.fourier_m, args.fourier_sigma)
+    if args.pretrain_resume:
+        ck = torch.load(args.pretrain_resume, map_location="cpu", weights_only=False)
+        net.load_state_dict(ck["model_state_dict"])
+        print(f"  предобучение продолжается из {args.pretrain_resume}")
     dtype = config.real(torch)
     Xt = torch.tensor(X, dtype=dtype)
     Yt = torch.tensor(Y, dtype=dtype)
@@ -344,6 +348,8 @@ def base_parser(description):
                    help="точек по t в сетке предобучения")
     p.add_argument("--pretrain_norm_weight", type=float, default=10.0,
                    help="вес штрафа за норму в фазе 0")
+    p.add_argument("--pretrain_resume", type=str, default=None,
+                   help="чекпоинт для продолжения предобучения (не с нуля)")
     p.add_argument("--finetune_iter", type=int, default=0,
                    help="фаза 0b: совместное дообучение data+norm+PDE "
                         "после предобучения (0 — выключено)")
