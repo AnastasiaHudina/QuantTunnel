@@ -63,9 +63,9 @@ def _try_add(entries, name, module_name, ckpt_pattern):
 def _make_models():
     entries = []
     _try_add(entries, "Тест 1: свободное движение",
-             "model.pinn_free", "pinn_free-*.pt")
+             "model.pinn_free", "pinn_free-51.pt")
     _try_add(entries, "Тест 2: туннелирование",
-             "model.pinn_barrier", "pinn_barrier-*.pt")
+             "model.pinn_barrier", "pinn_barrier_sup2-*.pt")
     _try_add(entries, "Тест 3: надбарьерное",
              "model.pinn_barrier_above", "pinn_barrier_above-*.pt")
     _try_add(entries, "Тест 4: резонанс в яме",
