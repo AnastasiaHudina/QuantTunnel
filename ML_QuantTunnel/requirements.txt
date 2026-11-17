@@ -3,6 +3,13 @@ scipy
 deepxde
 torch
 
+# Веб-приложение (webapp/): FastAPI-бэкенд + Streamlit-фронтенд.
+fastapi
+uvicorn
+streamlit
+plotly
+requests
+
 # DeepXDE поддерживает несколько бэкендов (TensorFlow, PyTorch, JAX, Paddle).
 # В этом проекте используется PyTorch, т.к. он не требует отдельной установки
 # TensorFlow. Перед запуском любого скрипта из model/ или scripts/ нужно
