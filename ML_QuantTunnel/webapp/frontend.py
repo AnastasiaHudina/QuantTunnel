@@ -53,6 +53,23 @@ def fetch_resonance(U0, a):
     return r.json()
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_param_ranges():
+    r = requests.get(f"{BACKEND}/api/param/ranges", timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+@st.cache_data(ttl=3600, show_spinner="Параметрический PINN: расчёт...")
+def fetch_param_evolution(W, d, eps, b, reference):
+    r = requests.get(f"{BACKEND}/api/param/evolution",
+                     params={"W": W, "d": d, "eps": eps, "b": b,
+                             "nx": 400, "nt": 80, "reference": reference},
+                     timeout=120)
+    r.raise_for_status()
+    return r.json()
+
+
 def field_values(u, v, mode):
     if mode == "prob":
         return u ** 2 + v ** 2
@@ -198,17 +215,28 @@ def main():
     # ---------------- Панель управления ----------------
     with st.sidebar:
         st.header("Панель управления")
-        kind = st.selectbox("Тип потенциала",
-                            ["Барьер", "Яма", "Свободное движение"])
-        if kind == "Барьер":
-            scen = st.selectbox("Режим", ["туннелирование (ε < W)",
-                                         "надбарьерное (ε > W)"])
-            key = "barrier_below" if scen.startswith("туннелирование") else "barrier_above"
-        elif kind == "Яма":
-            key = "well"
-            st.caption("Резонанс n=2 (чётное состояние)")
+        work_mode = st.radio("Режим работы",
+                             ["Готовые сценарии", "Параметрический PINN"])
+        if work_mode == "Готовые сценарии":
+            kind = st.selectbox("Тип потенциала",
+                                ["Барьер", "Яма", "Свободное движение"])
+            if kind == "Барьер":
+                scen = st.selectbox("Режим", ["туннелирование (ε < W)",
+                                              "надбарьерное (ε > W)"])
+                key = "barrier_below" if scen.startswith("туннелирование") else "barrier_above"
+            elif kind == "Яма":
+                key = "well"
+                st.caption("Резонанс n=2 (чётное состояние)")
+            else:
+                key = "free"
         else:
-            key = "free"
+            rng = fetch_param_ranges()
+            st.caption("Произвольные параметры (барьер). Модель обучена на "
+                       "150 конфигурациях, диапазон ниже.")
+            pW = st.slider("W — высота барьера", *rng["W"], 1.0, 0.05)
+            pd = st.slider("d — ширина барьера", *rng["d"], 1.0, 0.05)
+            peps = st.slider("ε — энергия частицы", *rng["eps"], 0.5, 0.05)
+            pb = st.slider("b — ширина пакета", *rng["b"], 1.0, 0.05)
 
         mode_label = st.radio("Режим отображения", list(MODES.keys()))
         mode = MODES[mode_label]
@@ -216,7 +244,10 @@ def main():
         st.divider()
         st.caption("Бэкенд: " + BACKEND)
 
-    data = fetch_evolution(key, show_ref)
+    if work_mode == "Готовые сценарии":
+        data = fetch_evolution(key, show_ref)
+    else:
+        data = fetch_param_evolution(pW, pd, peps, pb, show_ref)
     params = data["params"]
 
     # ---------------- Параметры сценария ----------------

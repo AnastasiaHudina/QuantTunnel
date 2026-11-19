@@ -26,7 +26,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from webapp.model_service import (
-    ModelService, resonance_curve, SCENARIOS,
+    ModelService, resonance_curve, SCENARIOS, ParamService, PARAM_RANGES,
 )
 from physics.analytics import resonance_energies
 
@@ -37,6 +37,7 @@ app.add_middleware(
 )
 
 service = ModelService()
+param_service = ParamService()
 
 
 def _pack(evo):
@@ -104,3 +105,17 @@ except AttributeError:
 @app.get("/api/health")
 def health():
     return {"status": "ok", "scenarios": list(SCENARIOS)}
+
+
+@app.get("/api/param/ranges")
+def param_ranges():
+    return PARAM_RANGES
+
+
+@app.get("/api/param/evolution")
+def param_evolution(W: float = 1.0, d: float = 1.0, eps: float = 0.5,
+                    b: float = 1.0, nx: int = 400, nt: int = 80,
+                    reference: bool = False):
+    nx = int(np.clip(nx, 50, 800))
+    nt = int(np.clip(nt, 10, 160))
+    return param_service.evolution(W, d, eps, b, nx, nt, reference)
