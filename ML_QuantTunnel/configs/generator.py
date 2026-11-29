@@ -106,8 +106,8 @@ BARRIER_RANGES = dict(
 
 WELL_RANGES = dict(
     U0=(0.5, 2.0),
-    a=(0.5, 2.0),
-    eps=(0.1, 2.5),
+    a=(1.0, 2.0),       # было (0.5, 2.0); при a < 1 резонансы часто вне eps
+    eps=(0.1, 3.5),     # было (0.1, 2.5); расширили, чтобы больше ε_n попало
     b=(0.5, 1.5),
     x0=-5.0,
 )
@@ -182,32 +182,51 @@ def sample_barrier_configs(n, rng, ranges=BARRIER_RANGES,
     return dict(W=W, d=d, b=b, eps=eps, x0=x0, mode=mode)
 
 
+from physics.analytics import resonance_energies  # уже есть в проекте
+
 def sample_well_configs(n, rng, ranges=WELL_RANGES):
     """
-    Генерация конфигураций ямы (без стратификации: у ямы нет
-    качественно разных режимов по ε, кроме резонансов).
-
-    Параметры
-    ---------
-    n : int
-        Число конфигураций.
-    rng : np.random.Generator
-        Генератор случайных чисел.
-    ranges : dict
-        Диапазоны параметров U0, a, eps, b и фиксированное x0.
-
-    Возвращает
-    ----------
-    configs : dict
-        Словарь с массивами U0, a, eps, b, x0.
+    Стратифицированная генерация конфигураций ямы.
+    Режимы (важно для покрытия резонансов D(ε)):
+      - resonance:     ε ≈ ε_n (пик, D ~ 1)
+      - antiresonance: ε между резонансами (провал D(ε))
+      - above:         ε >> U0 (гладкая область, слабое возмущение)
     """
-    U0 = rng.uniform(*ranges["U0"], size=n)
-    a = rng.uniform(*ranges["a"], size=n)
-    eps = rng.uniform(*ranges["eps"], size=n)
-    b = rng.uniform(*ranges["b"], size=n)
-    x0 = np.full(n, ranges["x0"])
+    n_res   = int(round(n * 0.40))
+    n_anti  = int(round(n * 0.30))
+    n_above = n - n_res - n_anti
 
-    return dict(U0=U0, a=a, eps=eps, b=b, x0=x0)
+    U0 = rng.uniform(*ranges["U0"], size=n)
+    a  = rng.uniform(*ranges["a"],  size=n)
+    b  = rng.uniform(*ranges["b"],  size=n)
+    eps = np.empty(n)
+    mode = np.empty(n, dtype=object)
+    eps_min, eps_max = ranges["eps"]
+
+    for i in range(n):
+        # Все положительные резонансы для этой (U0, a)
+        res = resonance_energies(U0[i], a[i], n_max=10)
+        res = res[(res > eps_min) & (res < eps_max)]
+
+        if i < n_res and len(res) > 0:
+            # Режим resonance: случайный резонанс с jitter ±5%
+            e_n = rng.choice(res)
+            eps[i] = e_n * (1.0 + rng.uniform(-0.05, 0.05))
+            mode[i] = "resonance"
+        elif i < n_res + n_anti and len(res) > 1:
+            # Между соседними резонансами (провал D(ε))
+            j = rng.integers(0, len(res) - 1)
+            eps[i] = 0.5 * (res[j] + res[j+1]) * (1.0 + rng.uniform(-0.1, 0.1))
+            mode[i] = "antiresonance"
+        else:
+            # above: сильно выше U0, но в диапазоне eps
+            lo = min(2.0 * U0[i], eps_max * 0.95)
+            eps[i] = rng.uniform(max(lo, eps_min), eps_max)
+            mode[i] = "above"
+
+    eps = np.clip(eps, eps_min, eps_max)
+    x0 = np.full(n, ranges["x0"])
+    return dict(U0=U0, a=a, eps=eps, b=b, x0=x0, mode=mode)
 
 
 def split_configs(configs, train_frac=TRAIN_FRAC, val_frac=VAL_FRAC,
@@ -341,3 +360,4 @@ if __name__ == "__main__":
     for key in ("W", "d", "eps", "b"):
         same = np.allclose(barrier[key], loaded[key])
         print(f"  {key}: совпадает = {same}")
+
