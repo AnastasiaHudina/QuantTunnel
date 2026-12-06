@@ -24,7 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import argparse
 
 from configs.generator import sample_barrier_configs
-from configs.make_dataset import valid_config, L, T, X0
+from configs.make_dataset import valid_config, L_BARRIER, T_BARRIER, X0
 from physics.reference_solver import simulate_tdse
 from physics.potentials import V_barrier
 from model.pinn_param import load_param_model
@@ -48,8 +48,8 @@ def main():
     rng = np.random.default_rng(args.seed)
     cfg = sample_barrier_configs(args.n * 4, rng)
 
-    x = np.linspace(-L, L, args.nx)
-    times = np.linspace(0.0, T, args.nt)
+    x = np.linspace(-L_BARRIER, L_BARRIER, args.nx)
+    times = np.linspace(0.0, T_BARRIER, args.nt)
 
     rows = []
     tested = 0
@@ -74,8 +74,8 @@ def main():
         norm = np.array([_trapz(prob[j], x) for j in range(args.nt)])
 
         # Эталон.
-        ref = simulate_tdse(lambda z: V_barrier(z, W, d), X0, b, eps, T,
-                            L_box=2.5 * L, nx=4096, dt=0.002,
+        ref = simulate_tdse(lambda z: V_barrier(z, W, d), X0, b, eps, T_BARRIER,
+                            L_box=2.5 * L_BARRIER, nx=4096, dt=0.002,
                             snapshot_times=times)
         D_ref = np.zeros(args.nt)
         for j, t in enumerate(times):

@@ -1,5 +1,4 @@
-set DDE_BACKEND=pytorch          # Windows; Linux: export DDE_BACKEND=pytorch
-uvicorn webapp.backend:app --host 127.0.0.1 --port 8000# QuantTunnel — веб-приложение
+# QuantTunnel — веб-приложение
 
 Интерактивный симулятор квантового туннелирования на основе PINN.
 Архитектура (по карточке проекта): **FastAPI-бэкенд** (инференс обученных
