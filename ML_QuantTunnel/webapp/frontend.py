@@ -20,6 +20,15 @@ BACKEND = os.environ.get("QUANTTUNNEL_API", "http://127.0.0.1:8000")
 st.set_page_config(page_title="QuantTunnel — PINN симулятор",
                    page_icon="⚛️", layout="wide")
 
+SLIDER_LABELS = {
+    "W": "W — высота барьера",
+    "d": "d — ширина барьера",
+    "U0": "U₀ — глубина ямы",
+    "a": "a — полуширина ямы",
+    "eps": "ε — энергия частицы",
+    "b": "b — ширина пакета",
+}
+
 MODES = {
     "|Ψ|² — плотность вероятности": "prob",
     "Re(Ψ) — действительная часть": "u",
@@ -54,17 +63,18 @@ def fetch_resonance(U0, a):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_param_ranges():
-    r = requests.get(f"{BACKEND}/api/param/ranges", timeout=30)
+def fetch_param_specs():
+    r = requests.get(f"{BACKEND}/api/param/specs", timeout=30)
     r.raise_for_status()
     return r.json()
 
 
 @st.cache_data(ttl=3600, show_spinner="Параметрический PINN: расчёт...")
-def fetch_param_evolution(W, d, eps, b, reference):
+def fetch_param_evolution(kind, p1, p2, eps, b, reference):
     r = requests.get(f"{BACKEND}/api/param/evolution",
-                     params={"W": W, "d": d, "eps": eps, "b": b,
-                             "nx": 400, "nt": 80, "reference": reference},
+                     params={"kind": kind, "p1": p1, "p2": p2, "eps": eps,
+                             "b": b, "nx": 400, "nt": 80,
+                             "reference": reference},
                      timeout=120)
     r.raise_for_status()
     return r.json()
@@ -230,13 +240,22 @@ def main():
             else:
                 key = "free"
         else:
-            rng = fetch_param_ranges()
-            st.caption("Произвольные параметры (барьер). Модель обучена на "
-                       "150 конфигурациях, диапазон ниже.")
-            pW = st.slider("W — высота барьера", *rng["W"], 1.0, 0.05)
-            pd = st.slider("d — ширина барьера", *rng["d"], 1.0, 0.05)
-            peps = st.slider("ε — энергия частицы", *rng["eps"], 0.5, 0.05)
-            pb = st.slider("b — ширина пакета", *rng["b"], 1.0, 0.05)
+            specs = fetch_param_specs()
+            pkind_label = st.selectbox("Тип потенциала",
+                                       ["Барьер", "Яма"], key="param_kind")
+            pkind = "barrier" if pkind_label == "Барьер" else "well"
+            spec = specs[pkind]
+            st.caption("Произвольные параметры. Модель обучена на 150 "
+                       "конфигурациях; вне диапазона результат ненадёжен.")
+            vals = {}
+            for sl in spec["sliders"]:
+                nice = SLIDER_LABELS.get(sl["name"], sl["name"])
+                vals[sl["name"]] = st.slider(nice, float(sl["min"]),
+                                             float(sl["max"]),
+                                             float(sl["default"]),
+                                             float(sl["step"]), key=f"p_{sl['name']}")
+            p1, p2 = vals[spec["names"][0]], vals[spec["names"][1]]
+            peps, pb = vals["eps"], vals["b"]
 
         mode_label = st.radio("Режим отображения", list(MODES.keys()))
         mode = MODES[mode_label]
@@ -247,8 +266,13 @@ def main():
     if work_mode == "Готовые сценарии":
         data = fetch_evolution(key, show_ref)
     else:
-        data = fetch_param_evolution(pW, pd, peps, pb, show_ref)
+        data = fetch_param_evolution(pkind, p1, p2, peps, pb, show_ref)
     params = data["params"]
+
+    if work_mode != "Готовые сценарии" and not params.get("valid", True):
+        st.warning("Эта комбинация параметров вне области, где модель "
+                    "обучена и проверена (пакет достигает границы за время "
+                    "моделирования). Значения ниже — ориентировочные.")
 
     # ---------------- Параметры сценария ----------------
     st.subheader(params["title"])

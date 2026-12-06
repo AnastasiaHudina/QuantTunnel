@@ -216,75 +216,148 @@ def resonance_curve(U0, a, eps_max=3.0, n=400):
 # Параметрический PINN (произвольные W, d, ε, b в обучающем диапазоне).
 # ---------------------------------------------------------------------------
 
-PARAM_RANGES = dict(W=(0.5, 2.0), d=(0.5, 2.0), eps=(0.35, 2.0), b=(0.5, 1.5))
-PARAM_L = 40.0
-PARAM_T = 8.0
 PARAM_X0 = -5.0
+
+# Спецификации параметрических моделей. Порядок четырёх параметров одинаков:
+# (сила потенциала, ширина, eps, b) — W/d для барьера, U0/a для ямы.
+PARAM_SPECS = {
+    "barrier": dict(
+        module="model.pinn_param", ckpt="pinn_param_barrier.pt",
+        L=40.0, T=8.0, label="Барьер",
+        names=("W", "d"), eps_range=(0.35, 2.0),
+        ranges=dict(W=(0.5, 2.0), d=(0.5, 2.0), b=(0.5, 1.5)),
+        defaults=dict(W=1.0, d=1.0, eps=0.5, b=1.0),
+        step=dict(W=0.05, d=0.05, eps=0.05, b=0.05),
+        v_func=lambda p1, p2: (lambda x: V_barrier(x, p1, p2)),
+        D_point=lambda e, p1, p2: D_barrier(e, p1, p2),
+        D_packet=lambda e, b, p1, p2: D_packet_barrier(e, b, p1, p2),
+        valid=lambda p1, p2, e, b: _valid_barrier(p1, p2, e, b),
+    ),
+    "well": dict(
+        module="model.pinn_param_well", ckpt="pinn_param_well.pt",
+        L=50.0, T=10.0, label="Яма",
+        names=("U0", "a"), eps_range=(0.15, 3.5),
+        ranges=dict(U0=(0.5, 2.0), a=(1.0, 2.0), b=(0.5, 1.5)),
+        defaults=dict(U0=1.0, a=1.5, eps=1.5, b=1.0),
+        step=dict(U0=0.05, a=0.05, eps=0.05, b=0.05),
+        v_func=lambda p1, p2: (lambda x: V_well(x, p1, p2)),
+        D_point=lambda e, p1, p2: D_well(e, p1, p2),
+        D_packet=lambda e, b, p1, p2: D_packet_well(e, b, p1, p2),
+        valid=lambda p1, p2, e, b: _valid_well(p1, p2, e, b),
+    ),
+}
+
+
+def _valid_barrier(W, d, eps, b):
+    from configs.make_dataset import valid_config
+    return bool(valid_config(W, d, eps, b))
+
+
+def _valid_well(U0, a, eps, b):
+    from configs.make_dataset import valid_config_well
+    return bool(valid_config_well(U0, a, eps, b))
+
+
+def param_spec(kind):
+    """Описание параметрического режима для фронтенда."""
+    s = PARAM_SPECS[kind]
+    return dict(
+        kind=kind, label=s["label"], names=list(s["names"]),
+        sliders=[
+            dict(name=s["names"][0], min=s["ranges"][s["names"][0]][0],
+                 max=s["ranges"][s["names"][0]][1],
+                 default=s["defaults"][s["names"][0]], step=s["step"][s["names"][0]]),
+            dict(name=s["names"][1], min=s["ranges"][s["names"][1]][0],
+                 max=s["ranges"][s["names"][1]][1],
+                 default=s["defaults"][s["names"][1]], step=s["step"][s["names"][1]]),
+            dict(name="eps", min=s["eps_range"][0], max=s["eps_range"][1],
+                 default=s["defaults"]["eps"], step=s["step"]["eps"]),
+            dict(name="b", min=s["ranges"]["b"][0], max=s["ranges"]["b"][1],
+                 default=s["defaults"]["b"], step=s["step"]["b"]),
+        ],
+        L=s["L"], T=s["T"],
+    )
 
 
 class ParamService:
-    """Параметрическая модель барьера: (W,d,eps,b) -> эволюция Ψ(x,t)."""
+    """Параметрические модели барьера и ямы: (p1,p2,eps,b) -> эволюция Ψ(x,t)."""
 
     def __init__(self):
-        self._net = None
+        self._nets = {}
         self._cache = {}
 
-    def net(self):
-        if self._net is None:
-            from model.pinn_param import load_param_model
-            self._net = load_param_model(
-                str(PROJECT_ROOT / "checkpoints" / "pinn_param_barrier.pt"))
-        return self._net
+    def net(self, kind):
+        if kind not in self._nets:
+            spec = PARAM_SPECS[kind]
+            mod = __import__(spec["module"], fromlist=["load_param_model"])
+            self._nets[kind] = mod.load_param_model(
+                str(PROJECT_ROOT / "checkpoints" / spec["ckpt"]))
+        return self._nets[kind]
 
-    def evolution(self, W, d, eps, b, nx=400, nt=80, reference=False):
-        W, d, eps, b = float(W), float(d), float(eps), float(b)
-        ck = (round(W, 4), round(d, 4), round(eps, 4), round(b, 4), nx, nt)
+    def evolution(self, p1, p2, eps, b, kind="barrier", nx=400, nt=80,
+                  reference=False):
+        spec = PARAM_SPECS[kind]
+        L, T = spec["L"], spec["T"]
+        p1, p2, eps, b = float(p1), float(p2), float(eps), float(b)
+        n1, n2 = spec["names"]
+        ck = (kind, round(p1, 4), round(p2, 4), round(eps, 4), round(b, 4),
+              nx, nt)
         if ck not in self._cache:
-            self._cache[ck] = self._compute(W, d, eps, b, nx, nt)
+            self._cache[ck] = self._compute(kind, p1, p2, eps, b, nx, nt)
         out = {"pinn": dict(self._cache[ck])}
         if reference:
             rck = ck + ("ref",)
             if rck not in self._cache:
-                self._cache[rck] = self._reference(W, d, eps, b, nx, nt)
+                self._cache[rck] = self._reference(kind, p1, p2, eps, b, nx, nt)
             out["reference"] = self._cache[rck]
         out["params"] = dict(
-            kind="barrier", title=f"Барьер (параметрический): W={W:.2f}, "
-            f"d={d:.2f}, ε={eps:.2f}, b={b:.2f}",
-            x0=PARAM_X0, b=b, eps=eps, L=PARAM_L, T=PARAM_T, x_start=d,
-            W=W, d=d, D_point=float(D_barrier(eps, W, d)),
-            D_packet=float(D_packet_barrier(eps, b, W, d)))
+            kind=kind, title=f"{spec['label']} (параметрический): "
+            f"{n1}={p1:.2f}, {n2}={p2:.2f}, ε={eps:.2f}, b={b:.2f}",
+            x0=PARAM_X0, b=b, eps=eps, L=L, T=T, x_start=p2,
+            n1_name=n1, n2_name=n2, n1=p1, n2=p2,
+            valid=spec["valid"](p1, p2, eps, b),
+            D_point=float(spec["D_point"](eps, p1, p2)),
+            D_packet=float(spec["D_packet"](eps, b, p1, p2)))
+        if kind == "barrier":
+            out["params"].update(W=p1, d=p2)
+        else:
+            out["params"].update(U0=p1, a=p2)
         return out
 
-    def _grid(self, W, d, eps, b, nx, nt):
-        x = np.linspace(-PARAM_L, PARAM_L, nx)
-        times = np.linspace(0.0, PARAM_T, nt)
+    def _grid(self, kind, p1, p2, eps, b, nx, nt):
+        L, T = PARAM_SPECS[kind]["L"], PARAM_SPECS[kind]["T"]
+        x = np.linspace(-L, L, nx)
+        times = np.linspace(0.0, T, nt)
         xx = np.tile(x, nt)
         tt = np.repeat(times, nx)
-        params = np.column_stack([np.full(nt * nx, W), np.full(nt * nx, d),
+        params = np.column_stack([np.full(nt * nx, p1), np.full(nt * nx, p2),
                                   np.full(nt * nx, eps), np.full(nt * nx, b)])
         return x, times, np.column_stack([xx, tt, params])
 
-    def _compute(self, W, d, eps, b, nx, nt):
-        x, times, raw = self._grid(W, d, eps, b, nx, nt)
-        y = self.net().predict_np(raw)
+    def _compute(self, kind, p1, p2, eps, b, nx, nt):
+        spec = PARAM_SPECS[kind]
+        x, times, raw = self._grid(kind, p1, p2, eps, b, nx, nt)
+        y = self.net(kind).predict_np(raw)
         u = y[:, 0].reshape(nt, nx)
         v = y[:, 1].reshape(nt, nx)
         prob = u ** 2 + v ** 2
-        mask = x >= d
+        mask = x >= p2
         D = np.array([_trapz(prob[i, mask], x[mask]) for i in range(nt)])
         norm = np.array([_trapz(prob[i], x) for i in range(nt)])
         return dict(x=x.tolist(), times=times.tolist(), u=u.tolist(),
                     v=v.tolist(), prob=prob.tolist(), D=D.tolist(),
                     norm=norm.tolist())
 
-    def _reference(self, W, d, eps, b, nx, nt):
-        x, times, _ = self._grid(W, d, eps, b, nx, nt)
-        ref = simulate_tdse(lambda z: V_barrier(z, W, d), PARAM_X0, b, eps,
-                            PARAM_T, L_box=2.5 * PARAM_L, nx=4096, dt=0.002,
+    def _reference(self, kind, p1, p2, eps, b, nx, nt):
+        spec = PARAM_SPECS[kind]
+        L, T = spec["L"], spec["T"]
+        x, times, _ = self._grid(kind, p1, p2, eps, b, nx, nt)
+        ref = simulate_tdse(spec["v_func"](p1, p2), PARAM_X0, b, eps,
+                            T, L_box=2.5 * L, nx=4096, dt=0.002,
                             snapshot_times=times)
         u = np.zeros((nt, nx)); v = np.zeros((nt, nx))
         D = np.zeros(nt); norm = np.zeros(nt)
-        mask = x >= d
+        mask = x >= p2
         for i, t in enumerate(times):
             psi = ref["snapshots"][float(t)]
             u[i] = np.interp(x, ref["x"], psi.real)
