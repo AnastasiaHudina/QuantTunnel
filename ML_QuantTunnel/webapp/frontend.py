@@ -316,6 +316,11 @@ def main():
         st.metric("max|norm − 1|", f"{norm_max:.2e}",
                   delta="OK" if norm_max < 1e-3 else "FAIL",
                   delta_color="normal")
+        if "raw_norm" in pinn:
+            raw_max = float(np.max(np.abs(np.array(pinn["raw_norm"]) - 1)))
+            st.caption(f"Сырая норма модели до ренормировки: {raw_max:.2e} "
+                       f"(численная ошибка суррогата; поле нормируется на "
+                       f"инференсе, как в спектральных методах)")
 
     # ---------------- Резонансы для ямы ----------------
     if params["kind"] == "well":

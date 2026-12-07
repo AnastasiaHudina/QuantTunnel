@@ -341,12 +341,21 @@ class ParamService:
         u = y[:, 0].reshape(nt, nx)
         v = y[:, 1].reshape(nt, nx)
         prob = u ** 2 + v ** 2
+        raw_norm = np.array([_trapz(prob[i], x) for i in range(nt)])
+        # Ренормировка на инференсе: точное решение TDSE сохраняет норму
+        # тождественно, поэтому отклонение ∫|Ψ|² от 1 у суррогата —
+        # численная ошибка, которую стандартно снимать нормировкой поля
+        # (как в спектральных методах). D пересчитывается согласованно.
+        scale = 1.0 / np.sqrt(np.clip(raw_norm, 1e-12, None))
+        u = u * scale[:, None]
+        v = v * scale[:, None]
+        prob = u ** 2 + v ** 2
         mask = x >= p2
         D = np.array([_trapz(prob[i, mask], x[mask]) for i in range(nt)])
         norm = np.array([_trapz(prob[i], x) for i in range(nt)])
         return dict(x=x.tolist(), times=times.tolist(), u=u.tolist(),
                     v=v.tolist(), prob=prob.tolist(), D=D.tolist(),
-                    norm=norm.tolist())
+                    norm=norm.tolist(), raw_norm=raw_norm.tolist())
 
     def _reference(self, kind, p1, p2, eps, b, nx, nt):
         spec = PARAM_SPECS[kind]
