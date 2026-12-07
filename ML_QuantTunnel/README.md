@@ -63,6 +63,15 @@ ML_QuantTunnel/
 python scripts/0_check_physics.py
 ```
 
+## Презентация и материалы
+
+- `docs/presentation.html` — итоговая презентация (11 слайдов, листание
+  стрелками), figures и GIF встроены.
+- `docs/presentation_outline.md` — текстовый скелет слайдов.
+- `docs/demo_onepage.md` — one-page инструкция для живого демо.
+- `checkpoints/figures/pres_*` — фигуры слайдов; `demo_*.gif` — резервные
+  анимации.
+
 ## Обучение PINN (свободное движение)
 
 ```bash
