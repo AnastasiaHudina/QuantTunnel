@@ -2,6 +2,21 @@
 
 Репозиторий для кодовой реализации проекта: моделирование одномерного временного уравнения Шрёдингера с помощью Physics-Informed Neural Networks (PINN).
 
+## Быстрый старт (запуск и демо)
+
+```bash
+git clone https://github.com/AnastasiaHudina/QuantTunnel
+cd QuantTunnel
+pip install -r ML_QuantTunnel/requirements.txt
+run_app.bat            # Windows; Linux/macOS: bash run_app.sh
+```
+
+Откроется http://localhost:8501 — веб-приложение с обученными моделями
+(дообучение не требуется). Подробная инструкция по передаче проекта,
+требованиям, проверке и демонстрации: **`ML_QuantTunnel/docs/HANDOFF.md`**;
+сценарий показа демо: `ML_QuantTunnel/docs/demo_onepage.md`; готовая
+презентация: `ML_QuantTunnel/docs/presentation.html`.
+
 ## О проекте
 
 Цель – разработать веб-приложение, которое моделирует движение квантовой частицы через потенциальный барьер или яму. Вместо классических численных методов используется PINN: нейросеть, которая обучена на уравнении Шрёдингера и может выдавать решение мгновенно.
